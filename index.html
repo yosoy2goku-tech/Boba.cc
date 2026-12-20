@@ -147,8 +147,9 @@
 	// Shared config, prepended to every script sent to Roblox.
 	const PRE = String.raw`local genv = getgenv()
 if not genv.BobaCfg then
-	genv.BobaCfg = { VisCheck = true, TargetPart = "Head", Priority = "Crosshair", FovRadius = 120, SilentOffX = 0, SilentOffY = 0, SilentSpread = 0.3, ShotOnly = false, RedirectMs = 300, AimFriends = false }
-end`
+	genv.BobaCfg = { VisCheck = true, TargetPart = "Head", Priority = "Crosshair", FovRadius = 120, SilentOffX = 0, SilentOffY = 0, SilentSpread = 0.3, ShotOnly = false, RedirectMs = 300, AimFriends = false, ShowFov = true }
+end
+if genv.BobaCfg.ShowFov == nil then genv.BobaCfg.ShowFov = true end`
 
 	// Each button carries its own Lua: "on" runs when enabled, "off" when disabled.
 	const SILENT_ON = String.raw`local Players = game:GetService("Players")
@@ -472,29 +473,47 @@ if not (hookmetamethod and newcclosure and checkcaller and getnamecallmethod) or
 end
 silent.hooked, silent.armed = true, true
 
-local fovCircle = Drawing.new("Circle")
-fovCircle.Color = Color3.fromRGB(255, 126, 182)
-fovCircle.Thickness = 1
-fovCircle.NumSides = 64
-fovCircle.Filled = false
-fovCircle.Transparency = 1
+local fovGui = Instance.new("ScreenGui")
+fovGui.Name = "BobaFov"
+fovGui.ResetOnSpawn = false
+fovGui.IgnoreGuiInset = true
+fovGui.DisplayOrder = 10
+if not pcall(function() fovGui.Parent = game:GetService("CoreGui") end) then
+	fovGui.Parent = gethui()
+end
+
+local fovCircle = Instance.new("Frame")
+fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+fovCircle.BackgroundTransparency = 1
+fovCircle.BorderSizePixel = 0
 fovCircle.Visible = false
+fovCircle.Parent = fovGui
+
+local fovCorner = Instance.new("UICorner")
+fovCorner.CornerRadius = UDim.new(1, 0)
+fovCorner.Parent = fovCircle
+
+local fovStroke = Instance.new("UIStroke")
+fovStroke.Color = Color3.fromRGB(255, 126, 182)
+fovStroke.Thickness = 1.5
+fovStroke.Parent = fovCircle
 
 conns[#conns + 1] = RunService.RenderStepped:Connect(function()
 	watchTool()
 	scanAim(os.clock())
 	local cam = workspace.CurrentCamera
 	if cam then
-		fovCircle.Visible = S.SilentAim
-		fovCircle.Position = silentCenter(cam)
-		fovCircle.Radius = S.FovRadius
+		local center = silentCenter(cam)
+		fovCircle.Visible = S.SilentAim and S.ShowFov
+		fovCircle.Position = UDim2.fromOffset(center.X, center.Y)
+		fovCircle.Size = UDim2.fromOffset(S.FovRadius * 2, S.FovRadius * 2)
 	end
 end)
 
 local function unload()
 	alive = false
 	S.SilentAim = false
-	pcall(function() fovCircle:Remove() end)
+	pcall(function() fovGui:Destroy() end)
 	if fireWatch.conn then pcall(function() fireWatch.conn:Disconnect() end) end
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	table.clear(conns)
@@ -536,7 +555,34 @@ local function eligible(p)
 	return ok and res == true
 end
 
+-- Skeleton lives in a ScreenGui inside CoreGui.
+local gui = Instance.new("ScreenGui")
+gui.Name = "BobaSkeleton"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 9
+if not pcall(function() gui.Parent = game:GetService("CoreGui") end) then
+	gui.Parent = gethui()
+end
+
 local skeletons = {}
+
+local function newLine()
+	local line = Instance.new("Frame")
+	line.AnchorPoint = Vector2.new(0.5, 0.5)
+	line.BackgroundColor3 = COLOR
+	line.BorderSizePixel = 0
+	line.Visible = false
+	line.Parent = gui
+	return line
+end
+
+local function setLine(line, a, b)
+	local delta = b - a
+	line.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+	line.Size = UDim2.fromOffset(delta.Magnitude, 2)
+	line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+	line.Visible = true
+end
 
 local function hideFrom(lines, from)
 	for i = from, #lines do lines[i].Visible = false end
@@ -545,7 +591,7 @@ end
 local function clearPlayer(p)
 	local lines = skeletons[p]
 	if not lines then return end
-	for _, l in ipairs(lines) do l:Remove() end
+	for _, l in ipairs(lines) do l:Destroy() end
 	skeletons[p] = nil
 end
 
@@ -571,21 +617,16 @@ local conn = RunService.RenderStepped:Connect(function()
 			local a = char:FindFirstChild(bone[1])
 			local b = char:FindFirstChild(bone[2])
 			if not (a and b) then continue end
-			local va, onA = cam:WorldToViewportPoint(a.Position)
-			local vb, onB = cam:WorldToViewportPoint(b.Position)
+			local va, onA = cam:WorldToScreenPoint(a.Position)
+			local vb, onB = cam:WorldToScreenPoint(b.Position)
 			if not (onA and onB) then continue end
 			used += 1
 			local line = lines[used]
 			if not line then
-				line = Drawing.new("Line")
-				line.Color = COLOR
-				line.Thickness = 1.5
-				line.Transparency = 1
+				line = newLine()
 				lines[used] = line
 			end
-			line.From = Vector2.new(va.X, va.Y)
-			line.To = Vector2.new(vb.X, vb.Y)
-			line.Visible = true
+			setLine(line, Vector2.new(va.X, va.Y), Vector2.new(vb.X, vb.Y))
 		end
 		hideFrom(lines, used + 1)
 	end
@@ -596,7 +637,8 @@ local removing = Players.PlayerRemoving:Connect(clearPlayer)
 local function unload()
 	conn:Disconnect()
 	removing:Disconnect()
-	for p in pairs(skeletons) do clearPlayer(p) end
+	gui:Destroy()
+	table.clear(skeletons)
 	if genv.SkeletonUnload == unload then genv.SkeletonUnload = nil end
 end
 genv.SkeletonUnload = unload`
@@ -681,6 +723,7 @@ if h then h.PlatformStand = false end`
 		{ label: "Silent Aim", on: SILENT_ON, off: SILENT_OFF },
 		{ label: "Vis Check", start: true, on: "genv.BobaCfg.VisCheck = true", off: "genv.BobaCfg.VisCheck = false" },
 		{ label: "Shot Only", on: "genv.BobaCfg.ShotOnly = true", off: "genv.BobaCfg.ShotOnly = false" },
+		{ label: "Show FOV", start: true, on: "genv.BobaCfg.ShowFov = true", off: "genv.BobaCfg.ShowFov = false" },
 	])
 	addToggles("visuals", [{ label: "Skeleton ESP", on: SKELETON_ON, off: SKELETON_OFF }])
 	addToggles("cheats", [
