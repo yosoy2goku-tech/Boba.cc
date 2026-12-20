@@ -24,6 +24,7 @@
 	.b2 { width: 360px; height: 360px; background: #ffc2e0; bottom: -80px; right: -60px; animation-delay: -5s }
 	.b3 { width: 280px; height: 280px; background: #ffffff; top: 40%; left: 45%; animation-delay: -9s }
 	@keyframes float { 50% { transform: translate(40px, -30px) scale(1.12) } }
+	@media (prefers-reduced-motion: reduce) { .blob, .dots i { animation: none } }
 
 	.glass {
 		background: var(--glass);
@@ -69,6 +70,7 @@
 		box-shadow: 0 4px 14px rgba(255,126,182,.3), inset 0 1px 0 #fff; transition: .2s;
 	}
 	button:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgba(255,126,182,.45), inset 0 1px 0 #fff }
+	button:focus-visible { outline: 3px solid var(--pink-deep); outline-offset: 2px }
 	button.on, button.sel { background: linear-gradient(180deg, #ff9ccb, #ff6fae); color: #fff }
 	.row { display: flex; gap: 8px; flex-wrap: wrap }
 
@@ -106,7 +108,7 @@
 			<h3>Editor</h3>
 			<textarea id="code" placeholder="print('boba.cc')"></textarea>
 			<div class="row">
-				<button onclick="run()">Execute</button>
+				<button onclick="execute()">Execute</button>
 				<button onclick="code.value=''">Clear</button>
 			</div>
 
@@ -141,24 +143,551 @@
 <script>
 	const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/web`)
 	const $ = (id) => document.getElementById(id)
-	const send = (name, state) => ws.send(JSON.stringify({ type: "action", data: { name, state } }))
+
+	// Shared config, prepended to every script sent to Roblox.
+	const PRE = String.raw`local genv = getgenv()
+if not genv.BobaCfg then
+	genv.BobaCfg = { VisCheck = true, TargetPart = "Head", Priority = "Crosshair", FovRadius = 120, SilentOffX = 0, SilentOffY = 0, SilentSpread = 0.3, ShotOnly = false, RedirectMs = 300, AimFriends = false }
+end`
+
+	// Each button carries its own Lua: "on" runs when enabled, "off" when disabled.
+	const SILENT_ON = String.raw`local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+if type(genv.SilentUnload) == "function" then pcall(genv.SilentUnload) end
+local alive = true
+local conns = {}
+local S = genv.BobaCfg
+S.SilentAim = true
+
+local silent = { armed = false, hooked = false, matchState = nil }
+local fireWatch = { tool = nil, conn = nil, untilT = 0, weapon = nil, root = nil }
+local SHOT_WINDOW = 0.08
+local shot = { start = -1, rx = 0, ry = 0 }
+local aim = { part = nil, t = -1, nextScan = 0 }
+local RAY_METHODS = { Raycast = true, FindPartOnRay = true, FindPartOnRayWithIgnoreList = true, FindPartOnRayWithWhitelist = true }
+
+local function bell() return (math.random() + math.random() + math.random() - 1.5) / 1.5 end
+
+local friendCache = {}
+local function isFriend(p)
+	local v = friendCache[p]
+	if v == nil then
+		friendCache[p] = false
+		task.spawn(function()
+			local ok, res = pcall(lp.IsFriendsWith, lp, p.UserId)
+			friendCache[p] = ok and res == true
+		end)
+		return false
+	end
+	return v
+end
+
+local function findMatchState()
+	local client = game:GetService("ReplicatedStorage"):FindFirstChild("Client")
+	local modules = client and client:FindFirstChild("Modules")
+	local inst = modules and modules:FindFirstChild("MatchState")
+	if not inst then return nil end
+	local ok, mod = pcall(require, inst)
+	if ok and type(mod) == "table" and type(mod.sameGame) == "function" and type(mod.sameTeam) == "function"
+	and type(mod.getMatchId) == "function" then
+		return mod
+	end
+	return nil
+end
+
+local function aimPartOf(char, cam, center)
+	local head = char:FindFirstChild("Head")
+	local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart")
+	if S.TargetPart == "Head" then return head or torso end
+	if S.TargetPart == "Torso" then return torso or head end
+	local best, bestD
+	for _, part in ipairs({ head or torso, torso or head }) do
+		local v = cam:WorldToViewportPoint(part.Position)
+		local d = (Vector2.new(v.X, v.Y) - center).Magnitude
+		if not bestD or d < bestD then best, bestD = part, d end
+	end
+	return best
+end
+
+local function silentCenter(cam)
+	if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter or not UserInputService.MouseEnabled then
+		return cam.ViewportSize / 2
+	end
+	return UserInputService:GetMouseLocation()
+end
+
+local function silentEligible(p)
+	local ms = silent.matchState
+	if not ms then return false end
+	local ok, res = pcall(function() return ms.sameGame(p, lp) and not ms.sameTeam(p, lp) end)
+	return ok and res == true
+end
+
+local clearParams = RaycastParams.new()
+clearParams.FilterType = Enum.RaycastFilterType.Exclude
+local function clearShot(origin, part, targetChar)
+	local ms = silent.matchState
+	local okId, matchId = pcall(ms.getMatchId, lp)
+	local maps = workspace:FindFirstChild("ActiveMaps")
+	local map = okId and type(matchId) == "string" and maps and maps:FindFirstChild(matchId) or nil
+	local ignore = { lp.Character }
+	local delta = part.Position - origin
+	for _ = 1, 12 do
+		clearParams.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(origin, delta, clearParams)
+		if not hit then return true end
+		local inst = hit.Instance
+		if inst:IsDescendantOf(targetChar) then return true end
+		local model = inst:FindFirstAncestorOfClass("Model")
+		local owner = model and Players:GetPlayerFromCharacter(model)
+		if owner then
+			if silentEligible(owner) then return false end
+			table.insert(ignore, model)
+		elseif map and inst:IsDescendantOf(map) and inst.Transparency >= 1 then
+			table.insert(ignore, inst)
+		else
+			return false
+		end
+	end
+	return false
+end
+
+local function pickSilentTarget(cam, origin, center)
+	local best, bestScore
+	for _, p in ipairs(Players:GetPlayers()) do
+		local char = p ~= lp and p.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum and hum.Health > 0 and silentEligible(p) and not (S.AimFriends and isFriend(p)) then
+			local part = aimPartOf(char, cam, center)
+			if part then
+				local v = cam:WorldToViewportPoint(part.Position)
+				local d2 = (Vector2.new(v.X, v.Y) - center).Magnitude
+				if v.Z > 0 and d2 <= S.FovRadius then
+					local score = d2
+					if S.Priority == "Distance" then
+						score = (part.Position - origin).Magnitude
+					elseif S.Priority == "Health" then
+						score = hum.Health
+					end
+					if (not bestScore or score < bestScore) and (not S.VisCheck or clearShot(origin, part, char)) then
+						best, bestScore = part, score
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function silentPart()
+	local cam = workspace.CurrentCamera
+	local char = lp.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (cam and root) then return nil end
+	return pickSilentTarget(cam, root.Position, silentCenter(cam))
+end
+
+local function shotPoint(part, cam)
+	local pos = part.Position
+	if S.SilentAim and cam then
+		local cf = cam.CFrame
+		local sp = math.clamp(S.SilentSpread, 0, 1.5)
+		local x = math.clamp(S.SilentOffX, -3, 3) + shot.rx * sp
+		local y = math.clamp(S.SilentOffY, -3, 3) + shot.ry * sp
+		pos += cf.RightVector * x + cf.UpVector * y
+	end
+	return pos
+end
+
+local isMouseDown = UserInputService.IsMouseButtonPressed
+local function firingNow()
+	if not S.ShotOnly then return true end
+	if isMouseDown(UserInputService, Enum.UserInputType.MouseButton1) then return true end
+	return os.clock() <= fireWatch.untilT
+end
+
+local function liveFire()
+	if isMouseDown(UserInputService, Enum.UserInputType.MouseButton1) then return true end
+	return os.clock() <= fireWatch.untilT
+end
+
+local function overridePoint()
+	local now = os.clock()
+	if S.SilentAim and silent.armed and firingNow() then
+		local part = aim.part
+		if part and part.Parent and now - aim.t < 0.15 then
+			if now - shot.start > SHOT_WINDOW then
+				shot.start = now
+				shot.rx, shot.ry = bell(), bell()
+			end
+			return shotPoint(part, workspace.CurrentCamera)
+		end
+	end
+	return nil
+end
+
+local function scanAim(now)
+	if not (S.SilentAim and silent.armed and fireWatch.weapon) then
+		aim.part = nil
+		return
+	end
+	if now < aim.nextScan then return end
+	aim.nextScan = now + 0.033
+	aim.part, aim.t = silentPart(), now
+end
+
+conns[#conns + 1] = UserInputService.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		fireWatch.untilT = os.clock() + S.RedirectMs / 1000
+	end
+end)
+
+local function equippedWeapon()
+	local char = lp.Character
+	local tool = char and char:FindFirstChildOfClass("Tool")
+	if tool and tool:FindFirstChild("fire") and tool:FindFirstChild("showBeam") then return tool end
+	return nil
+end
+
+local function watchTool()
+	fireWatch.weapon = equippedWeapon()
+	local char = lp.Character
+	fireWatch.root = char and char:FindFirstChild("HumanoidRootPart")
+	local tool = lp.Character and lp.Character:FindFirstChildOfClass("Tool")
+	if tool == fireWatch.tool then return end
+	if fireWatch.conn then fireWatch.conn:Disconnect() end
+	fireWatch.tool, fireWatch.conn = tool, nil
+	if tool then
+		fireWatch.conn = tool.Activated:Connect(function() fireWatch.untilT = os.clock() + S.RedirectMs / 1000 end)
+	end
+end
+
+local function weaponScript(tool)
+	if not getcallingscript then return true, false end
+	local ok, cs = pcall(getcallingscript)
+	cs = ok and cs or nil
+	if cs == nil then return true, false end
+	local a = cs
+	for _ = 1, 6 do
+		if a == tool then return true, true end
+		a = a.Parent
+		if a == nil then break end
+	end
+	return false, true
+end
+
+local function sharedHook(handler)
+	local hooks = genv.BobaHooks
+	if not hooks then
+		hooks = {}
+		genv.BobaHooks = hooks
+	end
+	local box = hooks.namecall
+	if not box then
+		box = {}
+		box.original = hookmetamethod(game, "__namecall", newcclosure(function(...)
+			local h = box.handler
+			if h then return h(box.original, ...) end
+			return box.original(...)
+		end))
+		hooks.namecall = box
+	end
+	box.handler = handler
+end
+
+local function rayShape(method, a1, a2)
+	if method == "Raycast" then
+		if typeof(a1) == "Vector3" and typeof(a2) == "Vector3" then return a1, a2 end
+		return nil
+	end
+	if typeof(a1) == "Ray" then return a1.Origin, a1.Direction end
+	return nil
+end
+
+local function looksLikeShot(origin, dir)
+	if dir.Magnitude < 0.01 then return false, false end
+	local cam = workspace.CurrentCamera
+	if cam then
+		local u, lv = dir.Unit, cam.CFrame.LookVector
+		if u.X * lv.X + u.Y * lv.Y + u.Z * lv.Z < 0.2 then return false, false end
+	end
+	local root = fireWatch.root
+	local nearRoot = root ~= nil and (origin - root.Position).Magnitude <= 8
+	local nearCam = cam ~= nil and (origin - cam.CFrame.Position).Magnitude <= 4
+	return nearRoot, nearCam
+end
+
+local function redirectRay(method, args, origin, dir)
+	local pos = overridePoint()
+	if not pos then return false end
+	local d = pos - origin
+	if d.Magnitude < 0.01 then return false end
+	local nd = d.Unit * dir.Magnitude
+	if method == "Raycast" then args[2] = nd else args[1] = Ray.new(origin, nd) end
+	return true
+end
+
+local function decideRay(method, ...)
+	local origin, dir = rayShape(method, ...)
+	if origin == nil then return nil end
+	local nearRoot, nearCam = looksLikeShot(origin, dir)
+	local shotLike = nearRoot or nearCam
+	if not shotLike then return nil end
+	if checkcaller() then return nil end
+	local isWeapon, known = weaponScript(fireWatch.weapon)
+	if not isWeapon then return nil end
+	local args = table.pack(...)
+	local firing = liveFire()
+	if nearRoot then
+		if not firing and (not known or S.ShotOnly) then return nil end
+	elseif not (known and firing) then
+		return nil
+	end
+	if redirectRay(method, args, origin, dir) then return args end
+	return nil
+end
+
+local function installNamecallHook()
+	sharedHook(function(original, self, ...)
+		local method = getnamecallmethod()
+		if RAY_METHODS[method] then
+			if self == workspace and alive and fireWatch.weapon and S.SilentAim then
+				local ok, args = pcall(decideRay, method, ...)
+				if setnamecallmethod then setnamecallmethod(method) end
+				if ok and args then return original(self, table.unpack(args, 1, args.n)) end
+			end
+		end
+		return original(self, ...)
+	end)
+end
+
+silent.matchState = findMatchState()
+if not silent.matchState then
+	return warn("Silent: MatchState not found")
+end
+if not (hookmetamethod and newcclosure and checkcaller and getnamecallmethod) or not pcall(installNamecallHook) then
+	return warn("Hook unavailable: namecall")
+end
+silent.hooked, silent.armed = true, true
+
+local fovCircle = Drawing.new("Circle")
+fovCircle.Color = Color3.fromRGB(255, 126, 182)
+fovCircle.Thickness = 1
+fovCircle.NumSides = 64
+fovCircle.Filled = false
+fovCircle.Transparency = 1
+fovCircle.Visible = false
+
+conns[#conns + 1] = RunService.RenderStepped:Connect(function()
+	watchTool()
+	scanAim(os.clock())
+	local cam = workspace.CurrentCamera
+	if cam then
+		fovCircle.Visible = S.SilentAim
+		fovCircle.Position = silentCenter(cam)
+		fovCircle.Radius = S.FovRadius
+	end
+end)
+
+local function unload()
+	alive = false
+	S.SilentAim = false
+	pcall(function() fovCircle:Remove() end)
+	if fireWatch.conn then pcall(function() fireWatch.conn:Disconnect() end) end
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	table.clear(conns)
+	if genv.SilentUnload == unload then genv.SilentUnload = nil end
+end
+genv.SilentUnload = unload`
+
+	const SILENT_OFF = String.raw`if type(genv.SilentUnload) == "function" then pcall(genv.SilentUnload) end`
+
+	const SKELETON_ON = String.raw`local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp = Players.LocalPlayer
+if type(genv.SkeletonUnload) == "function" then pcall(genv.SkeletonUnload) end
+
+local COLOR = Color3.fromRGB(255, 126, 182)
+local R15 = {
+	{ "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+	{ "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+	{ "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+	{ "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+	{ "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local R6 = { { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" } }
+
+local matchState
+do
+	local client = game:GetService("ReplicatedStorage"):FindFirstChild("Client")
+	local modules = client and client:FindFirstChild("Modules")
+	local inst = modules and modules:FindFirstChild("MatchState")
+	local ok, mod = pcall(require, inst)
+	if ok and type(mod) == "table" and type(mod.sameGame) == "function" and type(mod.sameTeam) == "function" then
+		matchState = mod
+	end
+end
+
+local function eligible(p)
+	if not matchState then return true end
+	local ok, res = pcall(function() return matchState.sameGame(p, lp) and not matchState.sameTeam(p, lp) end)
+	return ok and res == true
+end
+
+local skeletons = {}
+
+local function hideFrom(lines, from)
+	for i = from, #lines do lines[i].Visible = false end
+end
+
+local function clearPlayer(p)
+	local lines = skeletons[p]
+	if not lines then return end
+	for _, l in ipairs(lines) do l:Remove() end
+	skeletons[p] = nil
+end
+
+local conn = RunService.RenderStepped:Connect(function()
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p == lp then continue end
+		local char = p.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local lines = skeletons[p]
+		if not (hum and hum.Health > 0 and eligible(p)) then
+			if lines then hideFrom(lines, 1) end
+			continue
+		end
+		if not lines then
+			lines = {}
+			skeletons[p] = lines
+		end
+		local bones = char:FindFirstChild("UpperTorso") and R15 or R6
+		local used = 0
+		for _, bone in ipairs(bones) do
+			local a = char:FindFirstChild(bone[1])
+			local b = char:FindFirstChild(bone[2])
+			if not (a and b) then continue end
+			local va, onA = cam:WorldToViewportPoint(a.Position)
+			local vb, onB = cam:WorldToViewportPoint(b.Position)
+			if not (onA and onB) then continue end
+			used += 1
+			local line = lines[used]
+			if not line then
+				line = Drawing.new("Line")
+				line.Color = COLOR
+				line.Thickness = 1.5
+				line.Transparency = 1
+				lines[used] = line
+			end
+			line.From = Vector2.new(va.X, va.Y)
+			line.To = Vector2.new(vb.X, vb.Y)
+			line.Visible = true
+		end
+		hideFrom(lines, used + 1)
+	end
+end)
+
+local removing = Players.PlayerRemoving:Connect(clearPlayer)
+
+local function unload()
+	conn:Disconnect()
+	removing:Disconnect()
+	for p in pairs(skeletons) do clearPlayer(p) end
+	if genv.SkeletonUnload == unload then genv.SkeletonUnload = nil end
+end
+genv.SkeletonUnload = unload`
+
+	const SKELETON_OFF = String.raw`if type(genv.SkeletonUnload) == "function" then pcall(genv.SkeletonUnload) end`
+
+	const SPEED_ON = String.raw`local c = game:GetService("Players").LocalPlayer.Character
+local h = c and c:FindFirstChildOfClass("Humanoid")
+if h then h.WalkSpeed = 50 end`
+
+	const SPEED_OFF = String.raw`local c = game:GetService("Players").LocalPlayer.Character
+local h = c and c:FindFirstChildOfClass("Humanoid")
+if h then h.WalkSpeed = 16 end`
+
+	const NOCLIP_ON = String.raw`if genv.BobaNoclip then genv.BobaNoclip:Disconnect() end
+genv.BobaNoclip = game:GetService("RunService").Stepped:Connect(function()
+	local c = game:GetService("Players").LocalPlayer.Character
+	if not c then return end
+	for _, p in ipairs(c:GetDescendants()) do
+		if p:IsA("BasePart") then p.CanCollide = false end
+	end
+end)`
+
+	const NOCLIP_OFF = String.raw`if genv.BobaNoclip then
+	genv.BobaNoclip:Disconnect()
+	genv.BobaNoclip = nil
+end`
+
+	const FLY_ON = String.raw`local lp = game:GetService("Players").LocalPlayer
+if genv.BobaFly then pcall(function() genv.BobaFly.conn:Disconnect() genv.BobaFly.vel:Destroy() end) end
+local char = lp.Character
+local hrp = char and char:FindFirstChild("HumanoidRootPart")
+local hum = char and char:FindFirstChildOfClass("Humanoid")
+if not (hrp and hum) then return warn("Fly: no character") end
+local vel = Instance.new("BodyVelocity")
+vel.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+vel.Velocity = Vector3.zero
+vel.Parent = hrp
+hum.PlatformStand = true
+genv.BobaFly = {
+	vel = vel,
+	conn = game:GetService("RunService").RenderStepped:Connect(function()
+		local cam = workspace.CurrentCamera
+		local dir = hum.MoveDirection
+		if dir.Magnitude == 0 then
+			vel.Velocity = Vector3.zero
+			return
+		end
+		local look, right = cam.CFrame.LookVector, cam.CFrame.RightVector
+		local f = dir:Dot(Vector3.new(look.X, 0, look.Z).Unit)
+		local s = dir:Dot(Vector3.new(right.X, 0, right.Z).Unit)
+		vel.Velocity = (look * f + right * s) * 60
+	end),
+}`
+
+	const FLY_OFF = String.raw`local f = genv.BobaFly
+if f then
+	pcall(function() f.conn:Disconnect() f.vel:Destroy() end)
+	genv.BobaFly = nil
+end
+local c = game:GetService("Players").LocalPlayer.Character
+local h = c and c:FindFirstChildOfClass("Humanoid")
+if h then h.PlatformStand = false end`
+
+	// Send a Lua script to Roblox with the shared config in front.
+	const runLua = (lua) => ws.send(JSON.stringify({ type: "execute", data: PRE + "\n" + lua }))
 
 	function addToggles(id, list) {
-		for (const [name, label, on] of list) {
+		for (const item of list) {
 			const b = document.createElement("button")
-			b.textContent = label
-			if (on) b.classList.add("on")
+			b.textContent = item.label
+			if (item.start) b.classList.add("on")
 			b.onclick = () => {
 				b.classList.toggle("on")
-				send(name, b.classList.contains("on"))
+				runLua(b.classList.contains("on") ? item.on : item.off)
 			}
 			$(id).appendChild(b)
 		}
 	}
 
-	addToggles("silent", [["SilentAim", "Silent Aim"], ["VisCheck", "Vis Check", true], ["ShotOnly", "Shot Only"]])
-	addToggles("visuals", [["SkeletonESP", "Skeleton ESP"]])
-	addToggles("cheats", [["Speed", "Speed"], ["Fly", "Fly"], ["Noclip", "Noclip"]])
+	addToggles("silent", [
+		{ label: "Silent Aim", on: SILENT_ON, off: SILENT_OFF },
+		{ label: "Vis Check", start: true, on: "genv.BobaCfg.VisCheck = true", off: "genv.BobaCfg.VisCheck = false" },
+		{ label: "Shot Only", on: "genv.BobaCfg.ShotOnly = true", off: "genv.BobaCfg.ShotOnly = false" },
+	])
+	addToggles("visuals", [{ label: "Skeleton ESP", on: SKELETON_ON, off: SKELETON_OFF }])
+	addToggles("cheats", [
+		{ label: "Speed", on: SPEED_ON, off: SPEED_OFF },
+		{ label: "Fly", on: FLY_ON, off: FLY_OFF },
+		{ label: "Noclip", on: NOCLIP_ON, off: NOCLIP_OFF },
+	])
 
 	for (const part of ["Head", "Torso", "Closest"]) {
 		const b = document.createElement("button")
@@ -167,14 +696,14 @@
 		b.onclick = () => {
 			document.querySelectorAll("#parts button").forEach((x) => x.classList.remove("sel"))
 			b.classList.add("sel")
-			send("TargetPart", part)
+			runLua(`genv.BobaCfg.TargetPart = "${part}"`)
 		}
 		$("parts").appendChild(b)
 	}
 
 	$("fov").oninput = (e) => {
 		$("fovVal").textContent = e.target.value
-		send("Fov", Number(e.target.value))
+		runLua(`genv.BobaCfg.FovRadius = ${Number(e.target.value)}`)
 	}
 
 	ws.onmessage = (e) => {
@@ -192,7 +721,7 @@
 		}
 	}
 
-	function run() {
+	function execute() {
 		ws.send(JSON.stringify({ type: "execute", data: $("code").value }))
 	}
 
