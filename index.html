@@ -69,8 +69,12 @@
 		box-shadow: 0 4px 14px rgba(255,126,182,.3), inset 0 1px 0 #fff; transition: .2s;
 	}
 	button:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgba(255,126,182,.45), inset 0 1px 0 #fff }
-	button.on { background: linear-gradient(180deg, #ff9ccb, #ff6fae); color: #fff }
+	button.on, button.sel { background: linear-gradient(180deg, #ff9ccb, #ff6fae); color: #fff }
 	.row { display: flex; gap: 8px; flex-wrap: wrap }
+
+	.slider { display: flex; align-items: center; gap: 12px; font-weight: 600 }
+	.slider b { min-width: 34px }
+	input[type=range] { padding: 0; height: 6px; accent-color: #ff7eb6; border-radius: 99px }
 
 	#results, #console { flex: 1; overflow: auto; border-radius: 14px; background: rgba(255,255,255,.35); padding: 8px; min-height: 120px; max-height: 240px }
 	#console { font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap }
@@ -105,7 +109,19 @@
 				<button onclick="run()">Execute</button>
 				<button onclick="code.value=''">Clear</button>
 			</div>
-			<h3>Cheats</h3>
+
+			<h3>Silent Aim</h3>
+			<div class="row" id="silent"></div>
+			<div class="row" id="parts"></div>
+			<label class="slider">FOV
+				<input type="range" id="fov" min="10" max="600" value="120">
+				<b id="fovVal">120</b>
+			</label>
+
+			<h3>Visuals</h3>
+			<div class="row" id="visuals"></div>
+
+			<h3>Movement</h3>
 			<div class="row" id="cheats"></div>
 		</div>
 
@@ -124,18 +140,42 @@
 
 <script>
 	const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/web`)
-	const cheats = ["Speed", "Fly", "Noclip"]
 	const $ = (id) => document.getElementById(id)
+	const send = (name, state) => ws.send(JSON.stringify({ type: "action", data: { name, state } }))
 
-	cheats.forEach((name) => {
-		const b = document.createElement("button")
-		b.textContent = name
-		b.onclick = () => {
-			b.classList.toggle("on")
-			ws.send(JSON.stringify({ type: "action", data: { name, state: b.classList.contains("on") } }))
+	function addToggles(id, list) {
+		for (const [name, label, on] of list) {
+			const b = document.createElement("button")
+			b.textContent = label
+			if (on) b.classList.add("on")
+			b.onclick = () => {
+				b.classList.toggle("on")
+				send(name, b.classList.contains("on"))
+			}
+			$(id).appendChild(b)
 		}
-		$("cheats").appendChild(b)
-	})
+	}
+
+	addToggles("silent", [["SilentAim", "Silent Aim"], ["VisCheck", "Vis Check", true], ["ShotOnly", "Shot Only"]])
+	addToggles("visuals", [["SkeletonESP", "Skeleton ESP"]])
+	addToggles("cheats", [["Speed", "Speed"], ["Fly", "Fly"], ["Noclip", "Noclip"]])
+
+	for (const part of ["Head", "Torso", "Closest"]) {
+		const b = document.createElement("button")
+		b.textContent = part
+		if (part === "Head") b.classList.add("sel")
+		b.onclick = () => {
+			document.querySelectorAll("#parts button").forEach((x) => x.classList.remove("sel"))
+			b.classList.add("sel")
+			send("TargetPart", part)
+		}
+		$("parts").appendChild(b)
+	}
+
+	$("fov").oninput = (e) => {
+		$("fovVal").textContent = e.target.value
+		send("Fov", Number(e.target.value))
+	}
 
 	ws.onmessage = (e) => {
 		const msg = JSON.parse(e.data)
